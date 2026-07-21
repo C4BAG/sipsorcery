@@ -149,10 +149,20 @@ namespace SIPSorcery.SIP
                         string headerString = message.Substring(endFistLinePosn + 2, endHeaderPosn - endFistLinePosn - 2);
                         sipMessage.SIPHeaders = SIPHeader.SplitHeaders(headerString);
 
-                        if (message.Length > endHeaderPosn + 4)
+                        // endHeaderPosn is a CHARACTER index into 'message' (the UTF-8 decoded string),
+                        // but the body is copied out of the raw BYTE 'buffer'. Non-ASCII characters in the
+                        // start line or headers are multi-byte in UTF-8 (e.g. a caller display name with
+                        // German umlauts: each 'ue'/'oe'/'ae' char is 2 bytes), so the character index is
+                        // smaller than the real byte offset. Using it directly as a byte offset started the
+                        // body copy too early and made it too long, prepending CR/LF junk before the SDP and
+                        // breaking media negotiation (one extra junk byte per non-ASCII char in the headers).
+                        // Convert the character index to a byte offset in the same encoding; the CRLFCRLF
+                        // header/body delimiter is 4 ASCII bytes, so the trailing +4 stays byte-accurate.
+                        int bodyStartBytePosn = sipEncoding.GetByteCount(message.Substring(0, endHeaderPosn)) + 4;
+                        if (buffer.Length > bodyStartBytePosn)
                         {
-                            sipMessage.Body = new byte[buffer.Length - (endHeaderPosn + 4)];
-                            Buffer.BlockCopy(buffer, endHeaderPosn + 4, sipMessage.Body, 0, buffer.Length - (endHeaderPosn + 4));
+                            sipMessage.Body = new byte[buffer.Length - bodyStartBytePosn];
+                            Buffer.BlockCopy(buffer, bodyStartBytePosn, sipMessage.Body, 0, buffer.Length - bodyStartBytePosn);
                         }
                     }
 
