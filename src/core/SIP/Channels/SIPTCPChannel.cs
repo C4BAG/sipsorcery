@@ -342,6 +342,13 @@ namespace SIPSorcery.SIP
         /// <returns>If successful a connected client socket or null if not.</returns>
         internal async Task<SocketError> ConnectClientAsync(IPEndPoint dstEndPoint, byte[] buffer, string serverCertificateName)
         {
+            // The client socket is bound to the listening end point, so every connection attempt to the same
+            // destination uses the same local port. A socket that is not handed over to m_connections must be
+            // closed on every failure path. Otherwise a pending or late connect keeps the local port busy and
+            // all further attempts fail with AddressAlreadyInUse until the socket is finalised (TFS #22265).
+            Socket clientSocket = null;
+            bool isSocketHandedOver = false;
+
             try
             {
                 // Map IPv4 to IPv6 for dual mode socket sends.
@@ -352,7 +359,7 @@ namespace SIPSorcery.SIP
 
                 logger.LogDebug($"ConnectClientAsync SIP {ProtDescr} Channel local end point of {ListeningSIPEndPoint} selected for connection to {dstEndPoint}.");
 
-                Socket clientSocket = new Socket(ListeningIPAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                clientSocket = new Socket(ListeningIPAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                 clientSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 clientSocket.LingerState = new LingerOption(true, 0);
 
@@ -384,26 +391,34 @@ namespace SIPSorcery.SIP
                     {
                         if (sockArgs.LastOperation == SocketAsyncOperation.Connect)
                         {
-                            connectTcs.SetResult(sockArgs.SocketError);
+                            // TrySetResult: after a timeout the socket is closed and the aborted connect still
+                            // completes here (OperationAborted). That must never throw on the I/O thread.
+                            connectTcs.TrySetResult(sockArgs.SocketError);
                         }
                     };
                     bool willRaiseEvent = clientSocket.ConnectAsync(connectArgs);
                     if (!willRaiseEvent && connectArgs.LastOperation == SocketAsyncOperation.Connect)
                     {
-                        connectTcs.SetResult(connectArgs.SocketError);
+                        connectTcs.TrySetResult(connectArgs.SocketError);
                     }
 
                     var timeoutTask = Task.Delay(TCP_ATTEMPT_CONNECT_TIMEOUT);
-                    var connectResult = await Task.WhenAny(connectTcs.Task, timeoutTask).ConfigureAwait(false);
+                    await Task.WhenAny(connectTcs.Task, timeoutTask).ConfigureAwait(false);
 
-                    if (timeoutTask.IsCompleted)
+                    // Check the connect task, not the timeout task: if the connect completed just as the timeout
+                    // expired, use its result instead of discarding a connection that is already established.
+                    if (!connectTcs.Task.IsCompleted)
                     {
                         logger.LogWarning($"SIP {ProtDescr} channel timed out attempting to establish a connection to {dstEndPoint}.");
+                        // Closing aborts the pending connect. Without it the OS keeps retrying in the background
+                        // and a late connect leaves an unused established connection on the local port.
+                        clientSocket.Close();
                         return SocketError.TimedOut;
                     }
                     else if (connectTcs.Task.Result != SocketError.Success)
                     {
                         logger.LogWarning($"SIP {ProtDescr} Channel send to {dstEndPoint} failed. Attempt to create a client socket failed with {connectTcs.Task.Result}.");
+                        clientSocket.Close();
                         return connectTcs.Task.Result;
                     }
                     else
@@ -419,10 +434,15 @@ namespace SIPSorcery.SIP
                         if (postConnectResult != SocketError.Success)
                         {
                             logger.LogWarning($"SIP {ProtDescr} Channel send to {dstEndPoint} failed. Attempt to connect to server at {dstEndPoint} failed with {postConnectResult}.");
+                            // The TLS channel already closes its stream here; Close is idempotent.
+                            clientSocket.Close();
                         }
                         else
                         {
                             m_connections.TryAdd(sipStmConn.ConnectionID, sipStmConn);
+                            // From here on the connection owns the socket. If SendOnConnected fails it cleans up
+                            // via OnSIPStreamDisconnected, so the catch block below must not close it again.
+                            isSocketHandedOver = true;
                             await SendOnConnected(sipStmConn, buffer).ConfigureAwait(false);
                         }
 
@@ -433,6 +453,12 @@ namespace SIPSorcery.SIP
             catch (Exception excp)
             {
                 logger.LogError($"Exception ConnectClientAsync. {excp}");
+
+                if (!isSocketHandedOver)
+                {
+                    clientSocket?.Close();
+                }
+
                 return SocketError.Fault;
             }
         }

@@ -18,7 +18,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
@@ -552,6 +554,60 @@ serverReadyEvent);
             Assert.True(testComplete.Task.IsCompleted);
             Assert.True(testComplete.Task.Result);
             Assert.True(requestCount == recvdReqCount, $"The count of {recvdReqCount} for the requests received did not match what was expected.");
+        }
+
+        /// <summary>
+        /// Tests that a TCP client connection attempt that fails, in particular one that runs into the
+        /// connect timeout, does not leave its socket open (TFS #22265).
+        /// The client socket is bound to the channel's listening end point. A socket left open after the
+        /// timeout keeps retrying the connect in the background. If the destination becomes reachable later,
+        /// the late connection blocks the local port and every new attempt to the same destination fails
+        /// with AddressAlreadyInUse until the socket is finalised.
+        /// The destination is in TEST-NET-1 (RFC 5737), which is not routed, so the SYN is dropped and the
+        /// connect has to time out. On a host without any route the connect fails immediately instead; the
+        /// socket must then be closed as well.
+        /// </summary>
+        [Fact]
+        public async Task TcpConnectTimeoutClosesSocketTest()
+        {
+            logger.LogDebug("--> " + System.Reflection.MethodBase.GetCurrentMethod().Name);
+            logger.BeginScope(System.Reflection.MethodBase.GetCurrentMethod().Name);
+
+            var unreachableEP = new IPEndPoint(IPAddress.Parse("192.0.2.1"), 5060);
+            var tcpChannel = new SIPTCPChannel(new IPEndPoint(IPAddress.Any, 0));
+            int localPort = tcpChannel.Port;
+
+            try
+            {
+                var result = await tcpChannel.ConnectClientAsync(unreachableEP, null, null).ConfigureAwait(false);
+
+                logger.LogDebug($"ConnectClientAsync from local port {localPort} to {unreachableEP} returned {result}.");
+                Assert.NotEqual(SocketError.Success, result);
+
+                // Closing the socket is synchronous, give the TCP stack a moment to drop the connection entry.
+                List<TcpConnectionInformation> openConnections = null;
+                for (int i = 0; i < 10; i++)
+                {
+                    openConnections = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
+                        .Where(x => x.LocalEndPoint.Port == localPort && unreachableEP.Equals(x.RemoteEndPoint))
+                        .ToList();
+
+                    if (openConnections.Count == 0)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(100).ConfigureAwait(false);
+                }
+
+                Assert.True(openConnections.Count == 0,
+                    $"The client socket was not closed after the failed connect ({result}): " +
+                    string.Join(", ", openConnections.Select(x => $"{x.LocalEndPoint}->{x.RemoteEndPoint} {x.State}")));
+            }
+            finally
+            {
+                tcpChannel.Close();
+            }
         }
 
         /// <summary>
