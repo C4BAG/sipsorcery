@@ -97,8 +97,22 @@ namespace SIPSorcery.Net
     {
         private static readonly ILogger logger = Log.Logger;
 
+        /// <summary>
+        /// The STUN error code an ICE agent answers a binding request with when both agents claim the
+        /// same role and its tiebreaker wins (RFC 8445 Section 7.3.1.1).
+        /// </summary>
+        internal const int ROLE_CONFLICT_ERROR_CODE = 487;
+
         //Previous RequestIds
         protected List<string> _cachedRequestTransactionIDs = new List<string>();
+
+        /// <summary>
+        /// The role each of our recent checks claimed, by transaction ID: true for ICE-CONTROLLING. A 487
+        /// answer is acted on by the role the check claimed (RFC 8445 Section 7.2.5.1), not the role held
+        /// when the answer arrives - a retransmission sent before the switch can be answered after it.
+        /// Kept for the transaction IDs in <see cref="_cachedRequestTransactionIDs"/>.
+        /// </summary>
+        private readonly Dictionary<string, bool> _checkRoles = new Dictionary<string, bool>();
 
         public RTCIceCandidate LocalCandidate;
         public RTCIceCandidate RemoteCandidate;
@@ -223,7 +237,11 @@ namespace SIPSorcery.Net
         /// </summary>
         public DateTime LastConnectedResponseAt { get; set; }
 
-        public bool IsLocalController { get; private set; }
+        /// <summary>
+        /// True if this agent is controlling. Changes with a role conflict (RFC 8445 Section 7.3.1.1), and
+        /// with it the pair priority (Section 6.1.2.3).
+        /// </summary>
+        public bool IsLocalController { get; internal set; }
 
         /// <summary>
         /// Timestamp for the most recent binding request received from the remote peer.
@@ -245,6 +263,70 @@ namespace SIPSorcery.Net
             LocalPriority = localCandidate.priority;
             RemotePriority = remoteCandidate.priority;
         }
+
+        /// <summary>
+        /// Records the role a check sent on this entry claimed, ICE-CONTROLLING or ICE-CONTROLLED.
+        /// </summary>
+        /// <param name="transactionID">The check's transaction ID.</param>
+        /// <param name="controlling">True if the check claimed the controlling role.</param>
+        internal void RecordCheckRole(string transactionID, bool controlling)
+        {
+            if (transactionID == null)
+            {
+                return;
+            }
+
+            lock (_checkRoles)
+            {
+                _checkRoles[transactionID] = controlling;
+
+                // Only the checks a response can still be matched to are worth remembering.
+                foreach (var stale in _checkRoles.Keys.Where(x => !_cachedRequestTransactionIDs.Contains(x)).ToList())
+                {
+                    _checkRoles.Remove(stale);
+                }
+            }
+        }
+
+        /// <summary>
+        /// The role a check sent on this entry claimed, or null if it isn't one of the recent checks.
+        /// </summary>
+        /// <param name="transactionID">The check's transaction ID.</param>
+        /// <returns>True if the check claimed the controlling role, false if the controlled role.</returns>
+        internal bool? GetCheckRole(string transactionID)
+        {
+            if (transactionID == null)
+            {
+                return null;
+            }
+
+            lock (_checkRoles)
+            {
+                return _checkRoles.TryGetValue(transactionID, out var controlling) ? controlling : (bool?)null;
+            }
+        }
+
+        /// <summary>
+        /// Puts the entry back to Waiting after a check of ours got a 487 Role Conflict, so that it is
+        /// checked again claiming the new role (RFC 8445 Section 7.2.5.1). A nomination of ours on it is
+        /// withdrawn: the check that carried it failed, and the role it was made in may be gone.
+        /// </summary>
+        internal void CheckAgainAfterRoleConflict()
+        {
+            State = ChecklistEntryState.Waiting;
+            Nominated = false;
+            ChecksSent = 0;
+            // As after a TURN permission: the next check starts the entry's timeout afresh.
+            FirstCheckSentAt = DateTime.MinValue;
+        }
+
+        /// <summary>
+        /// Whether a STUN message is a 487 Role Conflict error response to a binding request (RFC 8445
+        /// Section 7.2.5.1).
+        /// </summary>
+        internal static bool IsRoleConflictResponse(STUNMessage message) =>
+            message?.Header.MessageType == STUNMessageTypesEnum.BindingErrorResponse &&
+            message.Attributes.Any(x => x is STUNErrorCodeAttribute error && error.ErrorCode == ROLE_CONFLICT_ERROR_CODE);
 
         public bool IsTransactionIDMatch(string id)
         {
@@ -328,9 +410,19 @@ namespace SIPSorcery.Net
             }
             else if (stunResponse.Header.MessageType == STUNMessageTypesEnum.BindingErrorResponse)
             {
-                logger.LogWarning($"ICE RTP channel a STUN binding error response was received from {remoteEndPoint}.");
-                logger.LogWarning($"ICE RTP channel check list entry set to failed: {RemoteCandidate}");
-                State = ChecklistEntryState.Failed;
+                if (IsRoleConflictResponse(stunResponse))
+                {
+                    // RFC 8445 Section 7.2.5.1: a role conflict isn't a failure, the pair is checked again in
+                    // the new role. RtpIceChannel switches the role before it gets here.
+                    logger.LogDebug($"ICE RTP channel a STUN 487 role conflict response was received from {remoteEndPoint}, checking the pair again: {RemoteCandidate}");
+                    CheckAgainAfterRoleConflict();
+                }
+                else
+                {
+                    logger.LogWarning($"ICE RTP channel a STUN binding error response was received from {remoteEndPoint}.");
+                    logger.LogWarning($"ICE RTP channel check list entry set to failed: {RemoteCandidate}");
+                    State = ChecklistEntryState.Failed;
+                }
             }
             else if (stunResponse.Header.MessageType == STUNMessageTypesEnum.CreatePermissionSuccessResponse)
             {

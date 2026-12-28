@@ -535,7 +535,20 @@ namespace SIPSorcery.Net
         private Timer _refreshTurnTimer;
         private DateTime _checklistStartedAt = DateTime.MinValue;
         private bool _includeAllInterfaceAddresses = false;
+        // STUN 400 Bad Request (RFC 8489 Section 14.8), for a binding request with a malformed role attribute.
+        private const int STUN_BAD_REQUEST_ERROR_CODE = 400;
+
+        // The tiebreaker this agent claims its role with (RFC 8445 Section 16.1). Changed together with the
+        // role after a 487 (Section 7.2.5.1), both under the checklist lock.
         private ulong _iceTiebreaker;
+
+        /// <summary>
+        /// The tiebreaker this agent claims its role with (RFC 8445 Section 16.1).
+        /// </summary>
+        internal ulong IceTiebreaker
+        {
+            get { lock (_checklist) { return _iceTiebreaker; } }
+        }
 
         public event Action<RTCIceCandidate> OnIceCandidate;
         public event Action<RTCIceConnectionState> OnIceConnectionStateChange;
@@ -1755,14 +1768,21 @@ namespace SIPSorcery.Net
             stunRequest.AddUsernameAttribute(RemoteIceUser + ":" + LocalIceUser);
             stunRequest.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.Priority, BitConverter.GetBytes(candidatePair.LocalPriority)));
 
-            if (IsController)
+            bool isController;
+            ulong tiebreaker;
+            lock (_checklist)
             {
-                stunRequest.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.IceControlling, NetConvert.GetBytes(_iceTiebreaker)));
+                // A role conflict changes the role and the tiebreaker together (GotRoleConflictResponse).
+                isController = IsController;
+                tiebreaker = _iceTiebreaker;
             }
-            else
-            {
-                stunRequest.Attributes.Add(new STUNAttribute(STUNAttributeTypesEnum.IceControlled, NetConvert.GetBytes(_iceTiebreaker)));
-            }
+
+            stunRequest.Attributes.Add(new STUNAttribute(
+                isController ? STUNAttributeTypesEnum.IceControlling : STUNAttributeTypesEnum.IceControlled,
+                NetConvert.GetBytes(tiebreaker)));
+
+            // A 487 answer is acted on by the role the check claimed (RFC 8445 Section 7.2.5.1).
+            candidatePair.RecordCheckRole(candidatePair.RequestTransactionID, isController);
 
             if (setUseCandidate)
             {
@@ -1909,6 +1929,10 @@ namespace SIPSorcery.Net
                             // it's likely to only be transient and does not impact the connection state.
                             logger.LogWarning($"ICE RTP channel received a STUN {stunMessage.Header.MessageType} with a transaction ID that did not match a checklist entry.");
                         }
+                    }
+                    else if (ChecklistEntry.IsRoleConflictResponse(stunMessage))
+                    {
+                        GotRoleConflictResponse(matchingChecklistEntry, stunMessage, remoteEndPoint);
                     }
                     else
                     {
@@ -2061,6 +2085,11 @@ namespace SIPSorcery.Net
 
                     OnStunMessageSent?.Invoke(stunErrResponse, remoteEndPoint, false);
                 }
+                else if (!ResolveRoleConflict(bindingRequest, remoteEndPoint, wasRelayed))
+                {
+                    // Answered with an error (487 Role Conflict, RFC 8445 Section 7.3.1.1, or 400 for a malformed
+                    // role attribute), the request goes no further.
+                }
                 else
                 {
                     ChecklistEntry matchingChecklistEntry = null;
@@ -2156,6 +2185,201 @@ namespace SIPSorcery.Net
                         }
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Acts on a 487 Role Conflict answer to one of our checks (RFC 8445 Section 7.2.5.1): the remote
+        /// peer claims the role the check claimed and its tiebreaker won. This agent takes the other role,
+        /// changes its tiebreaker and checks the pair again claiming the new role. The pair isn't failed.
+        /// </summary>
+        /// <remarks>
+        /// The role and the tiebreaker change before the pair goes back to Waiting, and under the lock the
+        /// checklist is processed with, so a check never claims the old role with the new tiebreaker.
+        /// </remarks>
+        /// <param name="entry">The checklist entry the check was sent on.</param>
+        /// <param name="response">The 487 error response.</param>
+        /// <param name="remoteEndPoint">The end point the response came from.</param>
+        private void GotRoleConflictResponse(ChecklistEntry entry, STUNMessage response, IPEndPoint remoteEndPoint)
+        {
+            // The role the check claimed, or the one held now for a check too old to be remembered.
+            bool checkWasControlling = entry.GetCheckRole(Encoding.ASCII.GetString(response.Header.TransactionId)) ?? IsController;
+
+            logger.LogDebug($"ICE RTP channel role conflict response from {remoteEndPoint} to a check claiming the " +
+                $"{(checkWasControlling ? "controlling" : "controlled")} role, taking the {(checkWasControlling ? "controlled" : "controlling")} role.");
+
+            bool switched;
+            lock (_checklist)
+            {
+                _iceTiebreaker = Crypto.GetRandomULong();
+                switched = TakeRole(!checkWasControlling);
+
+                // The pair media is already using carries on: its next check claims the new role.
+                if (entry != NominatedEntry)
+                {
+                    entry.GotStunResponse(response, remoteEndPoint);
+                }
+            }
+
+            if (switched)
+            {
+                NominateAfterRoleSwitch();
+            }
+        }
+
+        /// <summary>
+        /// Takes the controlling or the controlled role after a role conflict (RFC 8445 Sections 7.2.5.1 and
+        /// 7.3.1.1): see <see cref="TakeRole"/> and <see cref="NominateAfterRoleSwitch"/>.
+        /// </summary>
+        /// <param name="controlling">True to take the controlling role, false the controlled one.</param>
+        private void SwitchRole(bool controlling)
+        {
+            if (TakeRole(controlling))
+            {
+                NominateAfterRoleSwitch();
+            }
+        }
+
+        /// <summary>
+        /// Takes the controlling or the controlled role. The pair priorities depend on the role (RFC 8445
+        /// Section 6.1.2.3), so the checklist is sorted again. Controlled, any nomination of ours not yet in
+        /// use is withdrawn: a controlled agent doesn't nominate.
+        /// </summary>
+        /// <param name="controlling">True to take the controlling role, false the controlled one.</param>
+        /// <returns>True if the role changed, false if it was held already.</returns>
+        private bool TakeRole(bool controlling)
+        {
+            lock (_checklist)
+            {
+                if (IsController == controlling)
+                {
+                    return false;
+                }
+
+                IsController = controlling;
+
+                foreach (var entry in _checklist)
+                {
+                    entry.IsLocalController = controlling;
+
+                    if (!controlling && entry.Nominated && entry != NominatedEntry)
+                    {
+                        entry.Nominated = false;
+                    }
+                }
+
+                _checklist.Sort();
+            }
+
+            logger.LogDebug($"ICE RTP channel switched to the {(controlling ? "controlling" : "controlled")} role after a role conflict.");
+            return true;
+        }
+
+        /// <summary>
+        /// After a switch to the controlling role: pairs that succeeded while controlled had no nomination
+        /// considered for them, so the best of them is nominated now.
+        /// </summary>
+        private void NominateAfterRoleSwitch()
+        {
+            if (IsController && NominatedEntry == null && _checklistState == ChecklistState.Running)
+            {
+                ProcessNominateLogicAsController(null);
+            }
+        }
+
+        /// <summary>
+        /// Detects and repairs a role conflict from an authenticated binding request (RFC 8445 Section
+        /// 7.3.1.1): the remote peer claims the role this agent has. The agent with the larger tiebreaker
+        /// keeps the role. When that's this agent, the request is answered with a 487 Role Conflict and goes
+        /// no further. Otherwise this agent takes the other role and the request is processed as usual.
+        /// </summary>
+        /// <param name="bindingRequest">The authenticated binding request.</param>
+        /// <param name="remoteEndPoint">The end point the request came from.</param>
+        /// <param name="wasRelayed">True if the request came through our TURN relay.</param>
+        /// <returns>True if the request can be processed, false if it was answered with an error.</returns>
+        private bool ResolveRoleConflict(STUNMessage bindingRequest, IPEndPoint remoteEndPoint, bool wasRelayed)
+        {
+            bool isController;
+            ulong tiebreaker;
+            lock (_checklist)
+            {
+                isController = IsController;
+                tiebreaker = _iceTiebreaker;
+            }
+
+            var roleAttribute = bindingRequest.Attributes.FirstOrDefault(x =>
+                x.AttributeType == (isController ? STUNAttributeTypesEnum.IceControlling : STUNAttributeTypesEnum.IceControlled));
+
+            if (roleAttribute == null)
+            {
+                // The remote peer claims the other role, or none: no conflict.
+                return true;
+            }
+
+            if (roleAttribute.Value == null || roleAttribute.Value.Length != 8)
+            {
+                // RFC 8445 Section 16.1: the attribute holds a 64 bit tiebreaker.
+                logger.LogWarning($"ICE RTP channel STUN binding request from {remoteEndPoint} had a {roleAttribute.AttributeType} attribute of {roleAttribute.Value?.Length ?? 0} bytes, rejecting.");
+                SendBindingErrorResponse(bindingRequest, remoteEndPoint, wasRelayed, STUN_BAD_REQUEST_ERROR_CODE, "Bad Request");
+                return false;
+            }
+
+            ulong remoteTiebreaker = NetConvert.ParseUInt64(roleAttribute.Value, 0);
+
+            if (tiebreaker >= remoteTiebreaker)
+            {
+                if (isController)
+                {
+                    // Both controlling and ours is the larger tiebreaker: this agent stays controlling.
+                    logger.LogDebug($"ICE RTP channel role conflict, binding request from {remoteEndPoint} claims the controlling role too, answering 487.");
+                    SendBindingErrorResponse(bindingRequest, remoteEndPoint, wasRelayed, ChecklistEntry.ROLE_CONFLICT_ERROR_CODE, "Role Conflict");
+                    return false;
+                }
+
+                // Both controlled and ours is the larger tiebreaker: this agent becomes controlling.
+                logger.LogDebug($"ICE RTP channel role conflict, binding request from {remoteEndPoint} claims the controlled role too, taking the controlling role.");
+                SwitchRole(true);
+            }
+            else
+            {
+                if (!isController)
+                {
+                    // Both controlled and theirs is the larger tiebreaker: this agent stays controlled.
+                    logger.LogDebug($"ICE RTP channel role conflict, binding request from {remoteEndPoint} claims the controlled role too, answering 487.");
+                    SendBindingErrorResponse(bindingRequest, remoteEndPoint, wasRelayed, ChecklistEntry.ROLE_CONFLICT_ERROR_CODE, "Role Conflict");
+                    return false;
+                }
+
+                // Both controlling and theirs is the larger tiebreaker: this agent becomes controlled.
+                logger.LogDebug($"ICE RTP channel role conflict, binding request from {remoteEndPoint} claims the controlling role too, taking the controlled role.");
+                SwitchRole(false);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Answers an authenticated binding request with an error. The response carries a MESSAGE-INTEGRITY
+        /// with the local password (RFC 8489 Section 9.1.4) and the FINGERPRINT ICE requires (RFC 8445
+        /// Section 7.2.2), and goes back the way the request came: through our TURN relay if it was relayed.
+        /// </summary>
+        private void SendBindingErrorResponse(STUNMessage bindingRequest, IPEndPoint remoteEndPoint, bool wasRelayed, int errorCode, string reasonPhrase)
+        {
+            var response = new STUNMessage(STUNMessageTypesEnum.BindingErrorResponse);
+            response.Header.TransactionId = bindingRequest.Header.TransactionId;
+            response.Attributes.Add(new STUNErrorCodeAttribute(errorCode, reasonPhrase));
+            byte[] responseBytes = response.ToByteBufferStringKey(LocalIcePassword, true);
+
+            var relayServer = wasRelayed ? _relayChecklistCandidate?.IceServer : null;
+            if (relayServer != null)
+            {
+                SendRelay(relayServer.Protocol, remoteEndPoint, responseBytes, relayServer.ServerEndPoint);
+                OnStunMessageSent?.Invoke(response, remoteEndPoint, true);
+            }
+            else
+            {
+                Send(RTPChannelSocketsEnum.RTP, remoteEndPoint, responseBytes);
+                OnStunMessageSent?.Invoke(response, remoteEndPoint, false);
             }
         }
 
